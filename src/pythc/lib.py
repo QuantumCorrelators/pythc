@@ -3,12 +3,10 @@ import logging
 import os
 from typing import Optional
 
-import cotengra as ctg
 import numpy as np
 import opt_einsum as oe
 import psutil
 import pyscf.lib as pyscflib
-import pytblis as pt
 
 logger = logging.getLogger()
 
@@ -24,15 +22,10 @@ def einsum(*args, **kwargs):
     """
     backend = os.environ.get("PYTHC_EINSUM", "opt_einsum")
 
-    if backend == "tblis":
-        pt.set_num_threads(cpu_count())
-        return pt.einsum(*args, **kwargs, optimize='optimal')
-    elif backend == "numpy":
+    if backend == "numpy":
         return np.einsum(*args, optimize=True, **kwargs)
     elif backend == "opt_einsum":
         return oe.contract(*args, **kwargs)
-    elif backend == "cotengra":
-        return contract_cotengra(*args)
     else:
         raise ValueError(f"Unknown einsum backend: {backend}")
 
@@ -465,70 +458,6 @@ def get_gpu_memory_mb() -> float:
     total_bytes = total_bytes / (1024 ** 2)
 
     return total_bytes
-
-
-
-def cotengra_target_size(safety=0.85, bytes_per_float=8) -> int:
-    if has_cuda_gpu():
-        remaining_mem_mb = get_gpu_memory_mb()
-        logger.info(f"GPU has {remaining_mem_mb}MB memory left")
-    else:
-        # 1. Get raw system memory
-        available_bytes = psutil.virtual_memory().available
-
-        # 2. Subtract a flat reserve for MKL thread buffers and system overhead.
-        # Adjust this depending on your thread count.
-        # (e.g., 192 threads * ~15MB per thread = ~2.8GB)
-        mkl_reserve_bytes = 4 * 1024 * 1024 * 1024
-        available_bytes = max(0, available_bytes - mkl_reserve_bytes)
-        remaining_mem_mb = available_bytes / 1024 / 1024
-    # 3. Apply safety margin to what's left
-    available_memory_bytes = remaining_mem_mb * 1024 * 1024
-    usable_bytes = available_memory_bytes * safety
-
-    # 4. Calculate total allowable elements in the footprint
-    total_elements = int(usable_bytes / bytes_per_float)
-
-    # 5. Divide by the concurrent tensor factor (safest is 4)
-    # This ensures size(A) + size(B) + size(C) + overhead <= total_elements
-    target_size = total_elements // 4
-    logger.info(
-        f"Allowed peak footprint: {usable_bytes / (1024**2):.2f} MB, "
-        f"Target size per tensor: {(target_size * bytes_per_float) / (1024**2):.2f} MB"
-    )
-    return target_size
-
-
-def get_optimizer(itemsize: int, max_repeats=1024) -> ctg.HyperOptimizer:
-    opt = ctg.ReusableHyperOptimizer(
-        minimize='flops', # STRICTLY prioritize flops
-        slicing_opts={'target_size': cotengra_target_size(bytes_per_float=itemsize)},
-        max_repeats=max_repeats, # Give it plenty of time to find the best sliced path
-        progbar=False,
-        parallel=False,
-    )
-    return opt
-
-def contract_cotengra(expr: str, *inputs):
-    logger.debug("building cotengra contraction")
-    if has_cuda_gpu():
-        import cupy as cp
-        shapes = [cp.shape(arr) for arr in inputs]
-    else:
-        shapes = [np.shape(arr) for arr in inputs]
-    itemsize = inputs[0].dtype.itemsize
-
-    # 1. Build the tree
-    tree = ctg.einsum_tree(expr, *shapes, optimize=get_optimizer(itemsize))
-
-    # 2. Reorder the contraction paths to minimize peak concurrent memory
-    tree.reorder_for_peak_size()
-    # 3. Check the exact peak memory the tree requires
-    peak_bytes = tree.peak_size() * itemsize
-    logger.info(f"Tree requires a peak concurrent memory of {peak_bytes / (1024**3):.2f} GB")
-    logger.info(f"carrying out contraction: {tree.contract_stats()}")
-    # 4. Execute the contraction
-    return tree.contract(arrays=inputs, progbar=False, implementation='cotengra')
 
 def has_cuda_gpu() -> bool:
     use_cuda = os.getenv("PYTHC_USE_CUDA", "True") == "True"
