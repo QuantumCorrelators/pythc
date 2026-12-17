@@ -4,11 +4,13 @@ import numpy as np
 import scipy as sp
 from pyscf import gto
 
-from pythc.decomp.cholesky import SymMetricOV, SymMetric, AccelRPCholesky, Cholesky
+from pythc.decomp.cholesky import AccelRPCholesky, Cholesky
 from pythc.grid import BeckeGrid
 from pythc.thc.checkpoints import GRID_BUILD, BASIS_FUNCTION_EVAL, GRID_PRUNING, FITTING_MATRIX, METRIC_INVERSION
+from pythc.thc.ls_ri_cholesky import mode_metric, validate_mode
 from pythc.thc.ls_thc_funcs import build_auxmol, build_aux_coulomb_inv, eval_basefuncs
-from pythc.thc.thc_base import THC_ERI, Mode, THC_ERI_Unrestricted, THC
+from pythc.thc.mode import mode_pair_kernel
+from pythc.thc.thc_base import THC_ERI, THC_ERI_Unrestricted, THC, Mode
 from pythc._tracking import observe
 
 logger = logging.getLogger()
@@ -47,6 +49,11 @@ class LS_snRI_Cholesky(THC):
         self.epsilon = epsilon
 
     def build(self, mode: Mode = "ao") -> THC_ERI:
+        """Build a spin-restricted snRI-Cholesky THC in ``mode``.
+
+        Supported modes are ``ao``, ``ov``, ``oo``, ``vv``, and ``mo``.
+        """
+        validate_mode(mode)
         grid_dense, weights_dense = BeckeGrid(self.mol, level=self.ri_grid_level).build()
         grid_prune, weights_prune = self.grid.build()
         logger.info(f"built dense grid of size: {len(grid_dense)}, pruned grid of size: {len(grid_prune)}")
@@ -70,17 +77,10 @@ class LS_snRI_Cholesky(THC):
 
         n_grid_prune = X_prune.shape[0]
 
-        L, X_pruned, piv, _ = self.prune_grid(X_prune, n_grid_prune, n_occ, is_ao=(mode == 'ao'))
+        L, X_pruned, piv, _ = self.prune_grid(X_prune, n_grid_prune, n_occ, mode)
         logger.info("pruned grid: %d -> %d points", n_grid_prune, X_pruned.shape[0])
 
-        if mode == 'ao':
-            S_Lg = (X_pruned @ X_dense.T) ** 2
-        else:
-            X_o_pruned = X_pruned[:, :n_occ]
-            X_v_pruned = X_pruned[:, n_occ:]
-            X_o_dense = X_dense[:, :n_occ]
-            X_v_dense = X_dense[:, n_occ:]
-            S_Lg = (X_o_pruned @ X_o_dense.T) * (X_v_pruned @ X_v_dense.T)
+        S_Lg = mode_pair_kernel(mode, X_pruned, X_dense, n_occ)
 
         observe.checkpoint(GRID_PRUNING)
         logger.info("building BTD fitting matrices: S_Lg will be %s", (X_pruned.shape[0], X_dense.shape[0]))
@@ -110,7 +110,13 @@ class LS_snRI_Cholesky(THC):
         return THC_ERI(self.mol.nelectron, X_pruned, Z, D)
 
     def build_unrestricted(self, mode: Mode = "ao") -> THC_ERI_Unrestricted:
-        if mode != 'ov':
+        """Build a spin-unrestricted snRI-Cholesky THC in ``mode``.
+
+        Supported modes are ``ov``, ``oo``, ``vv``, and ``mo``; ``ao`` is not
+        supported for unrestricted fitting.
+        """
+        validate_mode(mode)
+        if mode == 'ao':
             raise NotImplementedError("fitting an unrestricted THC in AO mode is currently not supported")
 
         S = self.mol.spin
@@ -151,22 +157,13 @@ class LS_snRI_Cholesky(THC):
 
         n_grid_prune = X_prune.shape[0]
         logger.info("pruning grids: threshold=%.1e", self.cholesky_threshold)
-        L_aa, X_alpha_pruned, piv_alpha, _ = self.prune_grid(X_alpha_prune, n_grid_prune, nocc_alpha)
+        L_aa, X_alpha_pruned, piv_alpha, _ = self.prune_grid(X_alpha_prune, n_grid_prune, nocc_alpha, mode)
         logger.info("pruned alpha grid: %d -> %d points", n_grid_prune, X_alpha_pruned.shape[0])
-        L_bb, X_beta_pruned, piv_beta, _ = self.prune_grid(X_beta_prune, n_grid_prune, nocc_beta)
+        L_bb, X_beta_pruned, piv_beta, _ = self.prune_grid(X_beta_prune, n_grid_prune, nocc_beta, mode)
         logger.info("pruned beta grid: %d -> %d points", n_grid_prune, X_beta_pruned.shape[0])
 
-        X_o_alpha_pruned = X_alpha_pruned[:, :nocc_alpha]
-        X_v_alpha_pruned = X_alpha_pruned[:, nocc_alpha:]
-        X_o_alpha_dense = X_alpha_dense[:, :nocc_alpha]
-        X_v_alpha_dense = X_alpha_dense[:, nocc_alpha:]
-        S_Lg_alpha = (X_o_alpha_pruned @ X_o_alpha_dense.T) * (X_v_alpha_pruned @ X_v_alpha_dense.T)
-
-        X_o_beta_pruned = X_beta_pruned[:, :nocc_beta]
-        X_v_beta_pruned = X_beta_pruned[:, nocc_beta:]
-        X_o_beta_dense = X_beta_dense[:, :nocc_beta]
-        X_v_beta_dense = X_beta_dense[:, nocc_beta:]
-        S_Lg_beta = (X_o_beta_pruned @ X_o_beta_dense.T) * (X_v_beta_pruned @ X_v_beta_dense.T)
+        S_Lg_alpha = mode_pair_kernel(mode, X_alpha_pruned, X_alpha_dense, nocc_alpha)
+        S_Lg_beta = mode_pair_kernel(mode, X_beta_pruned, X_beta_dense, nocc_beta)
 
         Y_alpha = S_Lg_alpha @ B_gM
         Y_beta = S_Lg_beta @ B_gM
@@ -187,19 +184,14 @@ class LS_snRI_Cholesky(THC):
 
         return THC_ERI_Unrestricted(self.mol.nelectron, X_alpha_pruned, X_beta_pruned, Z_aa, Z_bb, Z_ab)
 
-    def prune_grid(self, X: np.ndarray, n_grid: int, n_occ: int, is_ao: bool = False) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        if n_occ > 0:
-            if is_ao:
-                A = SymMetric(X)
-            else:
-                X_o = X[:, :n_occ]
-                X_v = X[:, n_occ:]
-                A = SymMetricOV(X_o, X_v)
+    def prune_grid(self, X: np.ndarray, n_grid: int, n_occ: int, mode: Mode) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        A = mode_metric(mode, X, n_occ)
+        if A is not None:
             L, piv, num_rank_a = self.cholesky_decomp.decompose(A, n_grid, self.cholesky_threshold)
             piv = piv[:num_rank_a]
             L = L[:, piv]
             X_pruned = X[piv, :]
-            S_Lg = A._function_mtx(piv, np.arange(n_grid))
+            S_Lg = mode_pair_kernel(mode, X_pruned, X, n_occ)
         else:
             L = np.zeros((0, n_grid))
             piv = np.empty((0, n_grid))

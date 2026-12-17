@@ -16,7 +16,7 @@ class Cholesky(ABC, Configurable):
     def decompose(self, A: FunctionMatrix, rank: int, err_tol: float = -1.0) -> tuple[np.ndarray, np.ndarray, int]:
         pass
 
-class SymMetricOV(FunctionMatrix):
+class AsymMetric(FunctionMatrix):
     def __init__(self, A, B):
         assert A.shape[0] == B.shape[0]
 

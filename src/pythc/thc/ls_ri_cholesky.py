@@ -7,15 +7,35 @@ from pyscf import gto
 
 from pythc.decomp.cholesky import AccelRPCholesky
 from pythc.decomp.cholesky import Cholesky
-from pythc.decomp.cholesky import SymMetric, SymMetricOV
+from pythc.decomp.cholesky import SymMetric, AsymMetric
 from pythc.grid import GridProvider, BeckeGrid
 from pythc.thc.checkpoints import GRID_BUILD, BASIS_FUNCTION_EVAL, GRID_PRUNING, FITTING_MATRIX, METRIC_INVERSION
 from pythc.thc.ls_thc_funcs import build_auxmol, build_aux_coulomb_inv, eval_basefuncs, contract_codensity_df_eri
-from pythc.thc.thc_base import THC_ERI, Mode, THC
+from pythc.thc.mode import _mode_blocks, Mode, validate_mode, mode_metric
+from pythc.thc.thc_base import THC_ERI, THC
 from pythc.thc.thc_base import THC_ERI_Unrestricted
 from pythc._tracking import observe
 
 logger = logging.getLogger()
+
+
+def _symmetric_df_factor(mode: Mode, X: np.ndarray, mo_coeff: np.ndarray, n_occ: int) -> np.ndarray:
+    """Return the AO-space fitting factor for modes with identical left/right blocks."""
+    if mode == "ov":
+        raise ValueError("'ov' requires distinct occupied and virtual factors")
+    left, _ = _mode_blocks(mode, X.shape[1], n_occ)
+    return X[:, left] @ mo_coeff[:, left].T
+
+
+def _contract_codensity_df_eri(mode: Mode, X, mo_coeff, mol, auxmol, j2c_inv, n_occ, n_vir):
+    """Contract the mode-selected pair density with the DF three-center integrals."""
+    if mode in ("ao", "ov"):
+        return contract_codensity_df_eri(mode, X, mo_coeff, mol, auxmol, j2c_inv, n_occ, n_vir)
+
+    # oo/vv/mo use the same AO-space factor on both sides, so delegate to the
+    # AO contraction after transforming the selected MO block back to AO space.
+    factor = _symmetric_df_factor(mode, X, mo_coeff, n_occ)
+    return contract_codensity_df_eri("ao", factor, mo_coeff, mol, auxmol, j2c_inv, n_occ, n_vir)
 
 
 class LS_RI_Cholesky(THC):
@@ -62,13 +82,16 @@ class LS_RI_Cholesky(THC):
         5. Construct the fitting matrix (E) using the pruned collocation matrix.
         6. Solve for the Coulomb kernel matrix (Z) efficiently using triangular solvers.
 
+        Supported modes are ``ao``, ``ov``, ``oo``, ``vv``, and ``mo``.
+
         Returns:
             THC_ERI: Dataclass containing the number of electrons, pruned X, and Z.
 
         Raises:
-            NotImplementedError: If the fitting mode is not 'ao' or 'ov'.
+            ValueError: If the fitting mode is unknown or selects an empty pair space.
         """
 
+        validate_mode(mode)
         grid, weigths = self.grid.build()
         observe.checkpoint(GRID_BUILD)
 
@@ -87,12 +110,9 @@ class LS_RI_Cholesky(THC):
         n_occ = self.mol.nelectron // 2
         n_virt = self.N - n_occ
 
-        if mode == 'ao':
-            A = SymMetric(X)
-        elif mode == 'ov':
-            A = SymMetricOV(X[:, :n_occ], X[:, n_occ:])
-        else:
-            raise NotImplementedError
+        A = mode_metric(mode, X, n_occ)
+        if A is None:
+            raise ValueError(f"fitting mode {mode!r} selects an empty pair space")
 
         n_grid = X.shape[0]
         L, piv, num_rank = self.cholesky_decomp.decompose(A, n_grid, self.cholesky_threshold)
@@ -108,7 +128,7 @@ class LS_RI_Cholesky(THC):
         j2c_inv = build_aux_coulomb_inv(auxmol)
         logger.info("building fitting matrix: n_aux=%d, X=%s", auxmol.nao_nr(), X_pruned.shape)
 
-        Y = contract_codensity_df_eri(mode, X_pruned, self.mo_coeff, self.mol, auxmol, j2c_inv, n_occ, n_virt)
+        Y = _contract_codensity_df_eri(mode, X_pruned, self.mo_coeff, self.mol, auxmol, j2c_inv, n_occ, n_virt)
         observe.checkpoint(FITTING_MATRIX)
 
         D = self.build_coulomb_matrix_sep(L, Y)
@@ -124,7 +144,8 @@ class LS_RI_Cholesky(THC):
         """
         Builds a spin-unrestricted Tensor Hypercontraction (THC) representation with grid pruning.
 
-        Note: Currently, this method is only supported in 'ov' (occupied-virtual) mode.
+        Supported modes are ``ov``, ``oo``, ``vv``, and ``mo``; unrestricted
+        ``ao`` fitting is not supported.
 
         Workflow summary:
         1. Extract alpha/beta molecular orbital coefficients and occupations.
@@ -140,9 +161,11 @@ class LS_RI_Cholesky(THC):
                                 matrices, and Coulomb kernels.
 
         Raises:
-            NotImplementedError: If the fitting mode is not set to 'ov'.
+            NotImplementedError: If the fitting mode is 'ao'.
+            ValueError: If the fitting mode is unknown.
         """
-        if mode != 'ov':
+        validate_mode(mode)
+        if mode == 'ao':
             raise NotImplementedError("fitting an unrestricted THC in AO mode is currently not supported")
 
         S = self.mol.spin
@@ -171,9 +194,9 @@ class LS_RI_Cholesky(THC):
         n_grid = X.shape[0]
 
         logger.info("pruning grids: threshold=%.1e", self.cholesky_threshold)
-        L_aa, X_alpha_pruned_aa = self.prune_grid(X_alpha, n_grid, nocc_alpha)
+        L_aa, X_alpha_pruned_aa = self.prune_grid(X_alpha, n_grid, nocc_alpha, mode)
         logger.info("pruned alpha grid: %d -> %d points", n_grid, X_alpha_pruned_aa.shape[0])
-        L_bb, X_beta_pruned_bb = self.prune_grid(X_beta, n_grid, nocc_beta)
+        L_bb, X_beta_pruned_bb = self.prune_grid(X_beta, n_grid, nocc_beta, mode)
         logger.info("pruned beta grid: %d -> %d points", n_grid, X_beta_pruned_bb.shape[0])
 
         observe.checkpoint(GRID_PRUNING)
@@ -183,8 +206,8 @@ class LS_RI_Cholesky(THC):
         logger.info("building fitting matrices: n_aux=%d, X_alpha=%s, X_beta=%s",
                     auxmol.nao_nr(), X_alpha_pruned_aa.shape, X_beta_pruned_bb.shape)
 
-        Y_alpha = contract_codensity_df_eri(mode, X_alpha_pruned_aa, mo_coeff_alpha, self.mol, auxmol, j2c_inv, nocc_alpha, nvir_alpha)
-        Y_beta = contract_codensity_df_eri(mode, X_beta_pruned_bb, mo_coeff_beta, self.mol, auxmol, j2c_inv, nocc_beta, nvir_beta)
+        Y_alpha = _contract_codensity_df_eri(mode, X_alpha_pruned_aa, mo_coeff_alpha, self.mol, auxmol, j2c_inv, nocc_alpha, nvir_alpha)
+        Y_beta = _contract_codensity_df_eri(mode, X_beta_pruned_bb, mo_coeff_beta, self.mol, auxmol, j2c_inv, nocc_beta, nvir_beta)
         observe.checkpoint(FITTING_MATRIX)
 
         Z_aa = Z_bb = np.zeros((n_grid, n_grid))
@@ -201,11 +224,9 @@ class LS_RI_Cholesky(THC):
 
         return THC_ERI_Unrestricted(self.mol.nelectron, X_alpha_pruned_aa, X_beta_pruned_bb, Z_aa, Z_bb, Z_ab)
 
-    def prune_grid(self, X: np.ndarray, n_grid: int, n_occ: int) -> tuple[np.ndarray, np.ndarray]:
-        if n_occ > 0:
-            X_o = X[:, :n_occ]
-            X_v = X[:, n_occ:]
-            A = SymMetricOV(X_o, X_v)
+    def prune_grid(self, X: np.ndarray, n_grid: int, n_occ: int, mode: Mode) -> tuple[np.ndarray, np.ndarray]:
+        A = mode_metric(mode, X, n_occ)
+        if A is not None:
             L, piv, num_rank_a = self.cholesky_decomp.decompose(A, n_grid, self.cholesky_threshold)
             piv = piv[:num_rank_a]
             L = L[:, piv]

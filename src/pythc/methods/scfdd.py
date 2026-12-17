@@ -95,7 +95,7 @@ class DensityDifferenceSCF:
             self.ref_vhf = self._exact_vhf(mol, dm, hermi)
             return self.ref_vhf
 
-        # Switch to THC once below the threshold.
+        # Switch to THC once beCouplingOperatorlow the threshold.
         if not self.thc_active:
             logger.info(f"SCF Cycle {self.cycles}: Energy diff {self.e_diff:.4f} < {self.thc_threshold}. Switching to THC.")
             self.thc_active = True

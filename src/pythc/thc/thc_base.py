@@ -1,14 +1,12 @@
 from abc import abstractmethod, ABC
 from pathlib import Path
-from typing import Literal
 
 import h5py
 import numpy as np
+from pythc.thc.mode import Mode
 
-from pythc._tracking import Configurable, observe
 import pythc.lib as lib
-
-type Mode = Literal['ao', 'ov', 'oo', 'vv', 'pr']
+from pythc._tracking import Configurable, observe
 
 
 class ERI(ABC):

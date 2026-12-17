@@ -4,7 +4,7 @@ import numpy as np
 import scipy as sp
 
 import pythc.lib as lib
-from pythc.decomp.cholesky import AccelRPCholesky, SymMetric, SymMetricOV
+from pythc.decomp.cholesky import AccelRPCholesky, SymMetric, AsymMetric
 from pythc.thc.ls_thc_funcs import eval_basefuncs
 from pythc.thc.thc_base import Mode
 from pythc.thc.ls_ri_thc import LS_RI_THC
@@ -30,7 +30,7 @@ class LS_RI_NNLS(LS_RI_THC):
         if mode == 'ao':
             metric = SymMetric(X_tmp)
         elif mode == 'ov':
-            metric = SymMetricOV(X_tmp[:, :n_occ], X_tmp[:, n_occ:])
+            metric = AsymMetric(X_tmp[:, :n_occ], X_tmp[:, n_occ:])
         else:
             raise NotImplementedError
             
